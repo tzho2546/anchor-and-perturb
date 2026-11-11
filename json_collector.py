@@ -1,10 +1,7 @@
 import json
 import os
 from typing import Optional
-
 from datetime import datetime
-
-
 
 class JSONCollector:
     def __init__(self, model_name: str = "qmix"):
@@ -14,7 +11,7 @@ class JSONCollector:
         self.logs = []
 
         # 确保保存目录存在
-        os.makedirs(os.path.dirname(os.path.abspath(model_name)), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.save_path)), exist_ok=True)
         # 初始化清空旧文件
         with open(self.save_path, "w", encoding="utf-8") as f:
             f.write("[\n")
@@ -29,6 +26,8 @@ class JSONCollector:
                 win_rate: float,
                 epsilon: float,
                 is_pulse: bool,
+                max_L: Optional[float] = None,
+                lazy_agent: Optional[int] = None,
                 extra_metadata: Optional[dict] = None):
         """
         同步打印终端 log，并写入结构化 JSON 数据
@@ -44,6 +43,12 @@ class JSONCollector:
             "epsilon": round(float(epsilon), 4),
             "is_pulse": is_pulse
         }
+
+        # Catch the new L_i telemetry we added to the main script
+        if max_L is not None:
+            entry["max_L"] = round(float(max_L), 4)
+        if lazy_agent is not None:
+            entry["lazy_agent"] = int(lazy_agent)
 
         if extra_metadata:
             entry.update(extra_metadata)

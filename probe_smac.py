@@ -152,16 +152,10 @@ class LazinessHeuristicProbe:
         if self.filled_size < self.window_size:
             self.filled_size += 1
 
-    def check(
-            self,
-            episode: int,
-            borderline: int = 1600,
-            recent_win_rate: float = 0.0,
-            win_rate_ceiling: float = 0.80,
-    ) -> Tuple[bool, int, np.ndarray]:
-        # Require a full global window of environment steps before diagnosing
+    def compute_L(self) -> np.ndarray:
+        """Recalculates latest_L using the current sliding window."""
         if self.filled_size < self.window_size:
-            return False, 0, self.latest_L
+            return self.latest_L
 
         c_i = np.zeros(self.n_agents, dtype=np.float32)
         h_i = np.zeros(self.n_agents, dtype=np.float32)
@@ -175,12 +169,9 @@ class LazinessHeuristicProbe:
                 h_i[i] = 0.0
                 continue
 
-            # Weight Q-spread by survival ratio over the shared window so early deaths
-            # reflect lower cumulative episode contribution without warping the timeline
             alive_spreads = self.spread_history[i, :self.filled_size][mask]
             c_i[i] = float(np.sum(alive_spreads) / float(self.filled_size))
 
-            # Compute action entropy strictly over alive decisions within the shared window
             alive_actions = self.action_history[i, :self.filled_size][mask]
             counts = np.bincount(alive_actions, minlength=self.n_actions)
             probs = counts / float(n_alive)
@@ -188,13 +179,23 @@ class LazinessHeuristicProbe:
             h_i[i] = float(-np.sum(probs * np.log(probs)))
 
         max_c = float(np.max(c_i))
-        L_i = (1.0 - (c_i / (max_c + 1e-5))) * np.exp(-self.beta * h_i)
-        self.latest_L = L_i
+        self.latest_L = (1.0 - (c_i / (max_c + 1e-5))) * np.exp(-self.beta * h_i)
+        return self.latest_L
+
+    def check(
+            self,
+            episode: int,
+            borderline: int = 1600,
+            recent_win_rate: float = 0.0,
+            win_rate_ceiling: float = 0.80,
+    ) -> Tuple[bool, int, np.ndarray]:
+        L_i = self.compute_L()
+        if self.filled_size < self.window_size:
+            return False, 0, self.latest_L
 
         max_agent = int(np.argmax(L_i))
         max_L = float(L_i[max_agent])
 
-        # Trigger only past borderline, above threshold, and when policy isn't already near-optimal
         is_flagged = (
             bool(max_L > self.threshold)
             and (episode >= borderline)
@@ -268,15 +269,13 @@ def run_experiment(
     tag = f"qmix_{mode}_seed{seed}_{map_name}"
     collector = JSONCollector(tag)
 
-    probe = None
-    if use_anp:
-        probe = LazinessHeuristicProbe(
-            n_agents=env_info["n_agents"],
-            n_actions=env_info["n_actions"],
-            window_size=1000,
-            beta=1.0,
-            threshold=auto_threshold,
-        )
+    probe = LazinessHeuristicProbe(
+        n_agents=env_info["n_agents"],
+        n_actions=env_info["n_actions"],
+        window_size=1000,
+        beta=1.0,
+        threshold=auto_threshold,
+    )
 
     if is_auto:
         injection_start = total_episodes + 1
@@ -515,8 +514,11 @@ def run_experiment(
         if (episode + 1) % 25 == 0:
             eval_score, win_rate = evaluate_greedy(env, learner, env_info, num_episodes=20)
             avg_train_25 = float(np.mean(episode_rewards[-25:]))
-
             is_pulse_active = bool(status == "PULSE")
+
+            # Extract L_i data for the JSON
+            current_max_L = float(np.max(probe.latest_L)) if probe else 0.0
+            current_lazy_agent = int(np.argmax(probe.latest_L)) if probe else -1
 
             collector.collect(
                 episode=episode,
@@ -527,12 +529,24 @@ def run_experiment(
                 win_rate=win_rate,
                 epsilon=float(np.max(eps_vec)),
                 is_pulse=is_pulse_active,
+                max_L=current_max_L,  # Logs to JSON
+                lazy_agent=current_lazy_agent  # Logs to JSON
             )
 
-        # 6. Console progress stream
+        # 6. Console progress stream (MUST BE UNINDENTED TO RUN EVERY EPISODE)
+        if probe is not None:
+            probe.compute_L()
+
         avg_train = float(np.mean(episode_rewards[-25:])) if len(episode_rewards) > 0 else 0.0
         disp_eps = float(np.max(eps_vec))
         elite_disp = f"{elite_buffer.size:03d}/500" if use_elite else "OFF"
+
+        if probe and probe.filled_size >= probe.window_size:
+            l_max_disp = f"{np.max(probe.latest_L):.3f}(A{np.argmax(probe.latest_L)})"
+        elif probe:
+            l_max_disp = f"{probe.filled_size}/{probe.window_size}"
+        else:
+            l_max_disp = "OFF"
 
         if intervention_active:
             status_tag = f"PULSE(A{target_agent})"
@@ -543,17 +557,16 @@ def run_experiment(
 
         print(
             f"\rEp {episode + 1:04d}/{total_episodes} [{status_tag:9s}] | "
+            f"L_i: {l_max_disp:>9s} | "
             f"Train: {avg_train:5.2f} | Eval Reward: {eval_score:5.2f} | "
             f"Win Rate: {win_rate * 100:5.1f}% | Elite: {elite_disp} | Epsilon: {disp_eps:.3f}",
             end="",
             flush=True,
         )
 
+        # Checkpoint newline only
         if (episode + 1) % 25 == 0:
             print()
-            if probe:
-                L_i_current = np.max(probe.latest_L)
-                print(f"Current L_I = {L_i_current}")
 
     env.close()
     print(f"\nFinished run for mode: {mode.upper()}\n")
@@ -563,15 +576,15 @@ def run_experiment(
 if __name__ == "__main__":
     mode = ("anp_auto")
     map_name = "MMM"
-    seed = 36
+    seed = 25
     total_episodes = 4500
     explore_stop = 1000
 
     pulse_start_pct = 0.500
     pulse_duration_pct = 0.083
 
-    auto_threshold = 0.094
-    auto_borderline = 3000
+    auto_threshold = 0.103
+    auto_borderline = 2500
     auto_pulse_duration = 200
     pulse_max_count = 1
     phi = 1.5  # >1.0 front-loads perturbation decay & delays anchor release shock

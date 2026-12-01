@@ -250,6 +250,7 @@ def run_experiment(
         auto_borderline: int = 1600,
         auto_pulse_duration: int = 350,
         pulse_max_count: int = 2,
+        min_pulse_gap: int = 350,  # Refractory settling gap after cooldown before next pulse
         phi: float = 1.5,  # Annealing aggressiveness parameter
 ):
     use_anp = mode in ["anp", "anp_r", "anp_auto", "anp_auto_r"]
@@ -301,14 +302,14 @@ def run_experiment(
         print(f"Horizon: {total_episodes} | Nominal Explore Stop: Ep {explore_stop}")
     print("#" * 70 + "\n")
 
-    base_lr = 5e-4
+    base_lr = 0.001
     train_steps_per_episode = 1
     batch_size = 32
 
     learner = VectorEpsilonQMIXLearner(env_info=env_info, lr=base_lr, target_update_interval=200)
 
     buffer = EpisodeReplayBuffer(
-        capacity=2000,
+        capacity=2500,
         episode_limit=env_info["episode_limit"],
         n_agents=env_info["n_agents"],
         obs_dim=env_info["obs_dim"],
@@ -329,6 +330,8 @@ def run_experiment(
 
     episode_rewards = []
     intervention_active = False
+    cooldown_active = False
+    first_injection_start = None
     eval_score = 0.0
     win_rate = 0.0
     pulse_count = 0
@@ -341,36 +344,40 @@ def run_experiment(
         else:
             current_nominal_eps = 0.05
 
-        is_post_pulse_cooldown = (
-                use_anp and (pulse_count > 0) and (injection_end <= episode < injection_end + cooldown_episodes)
-        )
+        cooldown_end = injection_end + cooldown_episodes
+        refractory_end = cooldown_end + min_pulse_gap
+
+        is_in_pulse = use_anp and (injection_start <= episode < injection_end)
+        is_post_pulse_cooldown = use_anp and (pulse_count > 0) and (injection_end <= episode < cooldown_end)
+        is_in_refractory = use_anp and (pulse_count > 0) and (cooldown_end <= episode < refractory_end)
 
         # 1. Action exploration scheduling (AnP Rollout Interface)
-        if use_anp and (injection_start <= episode < injection_end):
+        if is_in_pulse:
             if not intervention_active:
                 if not is_auto and target_agent is None:
-                    # In static AnP mode, use probe L_i if ready, else fallback to random
                     if probe is not None and np.max(probe.latest_L) > 0:
                         target_agent = int(np.argmax(probe.latest_L))
                     else:
                         target_agent = np.random.randint(0, env_info["n_agents"])
-                    pulse_count += 1  # Ensure static AnP also triggers post-pulse cooldown
+                    pulse_count += 1
+                    if first_injection_start is None:
+                        first_injection_start = episode
 
                 print("\n" + "=" * 60)
                 if is_auto:
-                    print(f">>> [AUTO TRIGGER]: L_i Threshold Exceeded. Targeting Agent {target_agent} at Ep {episode}")
+                    print(
+                        f">>> [AUTO TRIGGER #{pulse_count}/{pulse_max_count}]: L_i Threshold Exceeded. Targeting Agent {target_agent} at Ep {episode}")
                 else:
                     print(
                         f">>> [SUPERVISOR TRIGGER]: Injecting Rank-1 Yank Vector (Agent {target_agent}) at Ep {episode}")
                 print(f">>> M=1 Exploration Active (phi={phi}) | N-1 Strictly Anchored (Greedy)")
                 print("=" * 60 + "\n")
                 intervention_active = True
+                cooldown_active = False
 
             progress = (episode - injection_start) / max(1, (injection_end - injection_start))
-            # Non-linear annealing governed by phi
             pulse_epsilon = 0.05 + 0.25 * ((1.0 - progress) ** phi)
 
-            # Strictly anchor non-targeted agents to 0.0 (Pure Greedy Stationary Background)
             eps_vec = np.zeros(env_info["n_agents"], dtype=np.float32)
             eps_vec[target_agent] = pulse_epsilon
             status = "PULSE"
@@ -379,16 +386,13 @@ def run_experiment(
             if intervention_active:
                 print("\n" + "=" * 60)
                 print(
-                    f">>> [SUPERVISOR RELEASE]: Pulse Completed at Ep {episode}. Starting Smooth Un-Anchor Ramp (phi={phi})")
+                    f">>> [SUPERVISOR RELEASE]: Pulse #{pulse_count} Completed at Ep {episode}. Starting Smooth Un-Anchor Ramp (phi={phi})")
                 print("=" * 60 + "\n")
                 intervention_active = False
+                cooldown_active = True
                 last_target_agent = target_agent
                 target_agent = None
 
-                if probe is not None:
-                    probe.reset_history()
-
-            # Smoothly un-anchor N-1 teammates from 0.0 back to current_nominal_eps using phi
             cooldown_progress = (episode - injection_end) / max(1, cooldown_episodes)
             anchor_release_eps = current_nominal_eps * (cooldown_progress ** phi)
 
@@ -398,10 +402,12 @@ def run_experiment(
             status = "COOLDOWN"
 
         else:
-            if intervention_active:
+            if intervention_active or cooldown_active:
                 intervention_active = False
+                cooldown_active = False
                 last_target_agent = target_agent
                 target_agent = None
+                # Reset probe ONLY once nominal epsilon is fully restored
                 if probe is not None:
                     probe.reset_history()
 
@@ -435,7 +441,8 @@ def run_experiment(
 
             actions, hidden, q_vals = learner.select_action(obs, hidden, avail, epsilon=eps_vec)
 
-            if probe is not None and not intervention_active:
+            # Only log probe stats under true NOMINAL exploration (exclude PULSE & COOLDOWN)
+            if probe is not None and status == "NOMINAL":
                 probe.update_step(actions, q_vals, avail)
 
             reward, terminated, info, next_obs, next_state = env.step(actions)
@@ -462,17 +469,15 @@ def run_experiment(
         buffer.insert(ep_data)
         episode_rewards.append(total_reward)
 
-        is_post_pulse_cooldown = (
-            use_anp and (pulse_count > 0) and (injection_end <= episode < injection_end + cooldown_episodes)
-        )
-
-        # 3. Check for automated AnP trigger (blocked during active pulse and post-pulse cooldown)
+        # 3. Check for automated AnP trigger (gapped by cooldown + min_pulse_gap + tail runway)
+        has_runway = (episode + 1 + auto_pulse_duration) <= total_episodes
         if (
-            is_auto
-            and episode >= auto_borderline
-            and not intervention_active
-            and not is_post_pulse_cooldown
-            and pulse_count < pulse_max_count
+                is_auto
+                and episode >= auto_borderline
+                and status == "NOMINAL"
+                and not is_in_refractory
+                and has_runway
+                and pulse_count < pulse_max_count
         ):
             is_flagged, max_agent, _ = probe.check(
                 episode=episode,
@@ -484,10 +489,12 @@ def run_experiment(
                 injection_end = min(injection_start + auto_pulse_duration, total_episodes)
                 target_agent = max_agent
                 pulse_count += 1
+                if first_injection_start is None:
+                    first_injection_start = injection_start
 
         # 4. Experience replay sampling
         can_collect_elite = (
-            (episode >= injection_start)
+            (first_injection_start is not None and episode >= first_injection_start)
             if use_anp
             else (episode >= auto_borderline)
         )
@@ -578,16 +585,17 @@ if __name__ == "__main__":
     map_name = "MMM"
     seed = 25
     total_episodes = 4500
-    explore_stop = 1000
+    explore_stop = 1360
 
     pulse_start_pct = 0.500
-    pulse_duration_pct = 0.083
+    pulse_duration_pct = 0.010
 
-    auto_threshold = 0.103
-    auto_borderline = 2500
+    auto_threshold = 0.120
+    auto_borderline = 2700
     auto_pulse_duration = 200
     pulse_max_count = 1
-    phi = 1.5  # >1.0 front-loads perturbation decay & delays anchor release shock
+    min_pulse_gap = 500
+    phi = 1.8  # >1.0 front-loads perturbation decay & delays anchor release shock
 
     run_experiment(
         mode=mode,
@@ -602,4 +610,5 @@ if __name__ == "__main__":
         auto_pulse_duration=auto_pulse_duration,
         pulse_max_count=pulse_max_count,
         phi=phi,
+        min_pulse_gap=min_pulse_gap
     )

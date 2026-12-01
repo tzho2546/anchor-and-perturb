@@ -1,0 +1,3 @@
+[
+{"episode": 25, "total_episodes": 5000, "status": "NOMINAL", "train_return": 1.5816, "eval_reward": 0.0518, "eval_win_rate": 0.0, "epsilon": 0.9848, "is_pulse": false, "max_L": 0.0, "lazy_agent": 0},
+{"episode": 50, "total_episodes": 5000, "status": "NOMINAL", "train_return": 1.623, "eval_reward": 0.0, "eval_win_rate": 0.0, "epsilon": 0.969, "is_pulse": false, "max_L": 0.0525, "lazy_agent": 6}

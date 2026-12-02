@@ -1,4 +1,4 @@
-[
+ [
 {"episode": 25, "total_episodes": 4500, "status": "NOMINAL", "train_return": 2.4509, "eval_reward": 0.6094, "eval_win_rate": 0.0, "epsilon": 0.9832, "is_pulse": false, "max_L": 0.0663, "lazy_agent": 8},
 {"episode": 50, "total_episodes": 4500, "status": "NOMINAL", "train_return": 2.5572, "eval_reward": 1.1053, "eval_win_rate": 0.0, "epsilon": 0.9658, "is_pulse": false, "max_L": 0.0668, "lazy_agent": 8},
 {"episode": 75, "total_episodes": 4500, "status": "NOMINAL", "train_return": 2.343, "eval_reward": 0.846, "eval_win_rate": 0.0, "epsilon": 0.9483, "is_pulse": false, "max_L": 0.0778, "lazy_agent": 8},

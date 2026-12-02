@@ -583,15 +583,15 @@ def run_experiment(
 if __name__ == "__main__":
     mode = ("anp_auto")
     map_name = "MMM"
-    seed = 25
+    seed = 42
     total_episodes = 4500
     explore_stop = 1360
 
     pulse_start_pct = 0.500
     pulse_duration_pct = 0.010
 
-    auto_threshold = 0.120
-    auto_borderline = 2700
+    auto_threshold = 0.09
+    auto_borderline = 1500
     auto_pulse_duration = 200
     pulse_max_count = 1
     min_pulse_gap = 500

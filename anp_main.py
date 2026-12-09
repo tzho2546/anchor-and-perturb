@@ -1,5 +1,8 @@
+import copy
+import inspect
 import random
 import warnings
+from collections import deque
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -119,11 +122,24 @@ class LazinessHeuristicProbe:
         self.flag_counts = np.zeros(n_agents, dtype=np.int64)
         self.detection_log = []
 
+        # Diagnostic telemetry buffers
+        self.last_alive_rate = np.zeros(n_agents, dtype=np.float32)
+        self.last_mean_spread = np.zeros(n_agents, dtype=np.float32)
+        self.last_h = np.zeros(n_agents, dtype=np.float32)
+        self.last_L_cond = np.zeros(n_agents, dtype=np.float32)  # survival-adjusted shadow L_i
+        self.alert_streak = 0
+        self.ceiling_block_count = 0
+
     def reset_history(self):
         self.global_ptr = 0
         self.filled_size = 0
         self.alive_mask.fill(False)
         self.latest_L.fill(0.0)
+        self.last_alive_rate.fill(0.0)
+        self.last_mean_spread.fill(0.0)
+        self.last_h.fill(0.0)
+        self.last_L_cond.fill(0.0)
+        self.alert_streak = 0
 
     def update_step(self, actions: List[int], q_vals: np.ndarray, avail_actions: List[List[int]]):
         idx = self.global_ptr % self.window_size
@@ -153,7 +169,7 @@ class LazinessHeuristicProbe:
             self.filled_size += 1
 
     def compute_L(self) -> np.ndarray:
-        """Recalculates latest_L using the current sliding window."""
+        """Recalculates latest_L and decomposed diagnostics using the current sliding window."""
         if self.filled_size < self.window_size:
             return self.latest_L
 
@@ -165,12 +181,19 @@ class LazinessHeuristicProbe:
             n_alive = int(np.sum(mask))
 
             if n_alive == 0:
+                self.last_alive_rate[i] = 0.0
+                self.last_mean_spread[i] = 0.0
                 c_i[i] = 0.0
                 h_i[i] = 0.0
                 continue
 
             alive_spreads = self.spread_history[i, :self.filled_size][mask]
-            c_i[i] = float(np.sum(alive_spreads) / float(self.filled_size))
+            alive_rate = n_alive / float(self.filled_size)
+            mean_spread = float(np.mean(alive_spreads))
+
+            self.last_alive_rate[i] = alive_rate
+            self.last_mean_spread[i] = mean_spread
+            c_i[i] = alive_rate * mean_spread  # identical to sum(alive_spreads) / filled_size
 
             alive_actions = self.action_history[i, :self.filled_size][mask]
             counts = np.bincount(alive_actions, minlength=self.n_actions)
@@ -178,8 +201,11 @@ class LazinessHeuristicProbe:
             probs = probs[probs > 0]
             h_i[i] = float(-np.sum(probs * np.log(probs)))
 
+        self.last_h = h_i.copy()
         max_c = float(np.max(c_i))
+        max_ms = float(np.max(self.last_mean_spread))
         self.latest_L = (1.0 - (c_i / (max_c + 1e-5))) * np.exp(-self.beta * h_i)
+        self.last_L_cond = (1.0 - (self.last_mean_spread / (max_ms + 1e-5))) * np.exp(-self.beta * h_i)
         return self.latest_L
 
     def check(
@@ -191,13 +217,23 @@ class LazinessHeuristicProbe:
     ) -> Tuple[bool, int, np.ndarray]:
         L_i = self.compute_L()
         if self.filled_size < self.window_size:
+            self.alert_streak = 0
             return False, 0, self.latest_L
 
         max_agent = int(np.argmax(L_i))
         max_L = float(L_i[max_agent])
 
+        above_thresh = bool(max_L > self.threshold)
+        if above_thresh:
+            self.alert_streak += 1
+        else:
+            self.alert_streak = 0
+
+        if above_thresh and (episode >= borderline) and (recent_win_rate >= win_rate_ceiling):
+            self.ceiling_block_count += 1
+
         is_flagged = (
-            bool(max_L > self.threshold)
+            above_thresh
             and (episode >= borderline)
             and (recent_win_rate < win_rate_ceiling)
         )
@@ -208,34 +244,110 @@ class LazinessHeuristicProbe:
                 "episode": episode,
                 "flagged_agent": max_agent,
                 "max_L": max_L,
+                "L_cond": float(self.last_L_cond[max_agent]),
+                "alive_rate": float(self.last_alive_rate[max_agent]),
+                "mean_spread": float(self.last_mean_spread[max_agent]),
+                "entropy": float(self.last_h[max_agent]),
+                "alert_streak": int(self.alert_streak),
             })
 
         return is_flagged, max_agent, L_i
 
-def evaluate_greedy(env, learner, env_info, num_episodes=20) -> Tuple[float, float]:
-    eval_rewards = []
-    eval_wins = []
+
+def evaluate_greedy(
+    env,
+    learner,
+    env_info,
+    num_episodes: int = 20,
+    anchor_rnn=None,
+    anchor_target: Optional[int] = None,
+) -> Dict[str, float]:
+    n_agents = env_info["n_agents"]
+    eval_rewards, eval_wins, eval_lens, eval_alive = [], [], [], []
+    q_means, q_spreads = [], []
+    anc_flips, anc_steps = 0, 0
+    pert_flips, pert_steps = 0, 0
 
     for _ in range(num_episodes):
         obs, state = env.reset()
-        hidden = learner.eval_rnn.init_hidden(env_info["n_agents"]).to(learner.device)
+        hidden = learner.eval_rnn.init_hidden(n_agents).to(learner.device)
+        anc_hidden = (
+            anchor_rnn.init_hidden(n_agents).to(learner.device)
+            if anchor_rnn is not None else None
+        )
         ep_reward = 0.0
         won = False
+        steps = 0
 
         for _ in range(env_info["episode_limit"]):
-            avail = [env.get_avail_agent_actions(i) for i in range(env_info["n_agents"])]
-            actions, hidden, _ = learner.select_action(obs, hidden, avail, epsilon=0.0)
+            avail = [env.get_avail_agent_actions(i) for i in range(n_agents)]
+            actions, hidden, q_vals = learner.select_action(obs, hidden, avail, epsilon=0.0)
+
+            # Compare against frozen pre-trigger policy if active
+            anc_actions = None
+            if anchor_rnn is not None:
+                obs_t = torch.FloatTensor(np.array(obs)).unsqueeze(0).to(learner.device)
+                inputs = learner._build_inputs(obs_t, 1).view(n_agents, -1)
+                with torch.no_grad():
+                    anc_q, anc_hidden = anchor_rnn(inputs, anc_hidden)
+                    anc_q = anc_q.cpu().numpy()
+                anc_actions = [
+                    int(np.argmax(np.where(np.asarray(avail[i]) == 1, anc_q[i], -1e9)))
+                    for i in range(n_agents)
+                ]
+
+            for i in range(n_agents):
+                av = np.asarray(avail[i])
+                if av[0] == 1:  # dead unit
+                    continue
+                valid_q = q_vals[i][av == 1]
+                q_means.append(float(np.max(valid_q)))
+                if len(valid_q) > 1:
+                    q_spreads.append(float(np.max(valid_q) - np.mean(valid_q)))
+
+                if anc_actions is not None:
+                    flipped = int(actions[i] != anc_actions[i])
+                    if i == anchor_target:
+                        pert_flips += flipped
+                        pert_steps += 1
+                    else:
+                        anc_flips += flipped
+                        anc_steps += 1
+
             reward, terminated, info, next_obs, next_state = env.step(actions)
             ep_reward += reward
             obs, state = next_obs, next_state
+            steps += 1
             if terminated:
                 won = bool(info.get("battle_won", False))
                 break
 
+        final_avail = [env.get_avail_agent_actions(i) for i in range(n_agents)]
+        alive_cnt = sum(1 for a in final_avail if a[0] == 0)
+
         eval_rewards.append(ep_reward)
         eval_wins.append(float(won))
+        eval_lens.append(steps)
+        eval_alive.append(alive_cnt)
 
-    return float(np.mean(eval_rewards)), float(np.mean(eval_wins))
+    return {
+        "eval_score": float(np.mean(eval_rewards)),
+        "win_rate": float(np.mean(eval_wins)),
+        "ep_len": float(np.mean(eval_lens)),
+        "allies_alive": float(np.mean(eval_alive)),
+        "q_mean": float(np.mean(q_means)) if q_means else 0.0,
+        "q_spread": float(np.mean(q_spreads)) if q_spreads else 0.0,
+        "flip_anc": (anc_flips / anc_steps) if anc_steps > 0 else 0.0,
+        "flip_pert": (pert_flips / pert_steps) if pert_steps > 0 else 0.0,
+    }
+
+
+def _collect_safe(collector: JSONCollector, accept_kwargs: bool, allowed_params: set, payload: Dict[str, Any]):
+    if accept_kwargs:
+        collector.collect(**payload)
+    else:
+        filtered = {k: v for k, v in payload.items() if k in allowed_params}
+        collector.collect(**filtered)
 
 
 def run_experiment(
@@ -269,6 +381,11 @@ def run_experiment(
 
     tag = f"qmix_{mode}_seed{seed}_{map_name}"
     collector = JSONCollector(tag)
+    collect_sig = inspect.signature(collector.collect)
+    collect_accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in collect_sig.parameters.values()
+    )
+    collect_allowed_params = set(collect_sig.parameters.keys())
 
     probe = LazinessHeuristicProbe(
         n_agents=env_info["n_agents"],
@@ -328,6 +445,23 @@ def run_experiment(
             n_actions=env_info["n_actions"],
         )
 
+    # Telemetry state
+    elite_meta = deque(maxlen=500)  # stays 1:1 with FIFO elite_buffer
+    anchor_rnn = None
+    anchor_target = None
+    prev_params = torch.cat([p.detach().flatten().cpu() for p in learner.eval_rnn.parameters()])
+    recent_losses: List[float] = []
+    eval_stats = {
+        "eval_score": 0.0,
+        "win_rate": 0.0,
+        "ep_len": 0.0,
+        "allies_alive": 0.0,
+        "q_mean": 0.0,
+        "q_spread": 0.0,
+        "flip_anc": 0.0,
+        "flip_pert": 0.0,
+    }
+
     episode_rewards = []
     intervention_active = False
     cooldown_active = False
@@ -363,13 +497,20 @@ def run_experiment(
                     if first_injection_start is None:
                         first_injection_start = episode
 
+                # Snapshot frozen pre-trigger policy for drift telemetry
+                anchor_rnn = copy.deepcopy(learner.eval_rnn).to(learner.device)
+                anchor_rnn.eval()
+                anchor_target = target_agent
+
                 print("\n" + "=" * 60)
                 if is_auto:
                     print(
-                        f">>> [AUTO TRIGGER #{pulse_count}/{pulse_max_count}]: L_i Threshold Exceeded. Targeting Agent {target_agent} at Ep {episode}")
+                        f">>> [AUTO TRIGGER #{pulse_count}/{pulse_max_count}]: L_i Threshold Exceeded. Targeting Agent {target_agent} at Ep {episode}"
+                    )
                 else:
                     print(
-                        f">>> [SUPERVISOR TRIGGER]: Injecting Rank-1 Yank Vector (Agent {target_agent}) at Ep {episode}")
+                        f">>> [SUPERVISOR TRIGGER]: Injecting Rank-1 Yank Vector (Agent {target_agent}) at Ep {episode}"
+                    )
                 print(f">>> M=1 Exploration Active (phi={phi}) | N-1 Strictly Anchored (Greedy)")
                 print("=" * 60 + "\n")
                 intervention_active = True
@@ -386,7 +527,8 @@ def run_experiment(
             if intervention_active:
                 print("\n" + "=" * 60)
                 print(
-                    f">>> [SUPERVISOR RELEASE]: Pulse #{pulse_count} Completed at Ep {episode}. Starting Smooth Un-Anchor Ramp (phi={phi})")
+                    f">>> [SUPERVISOR RELEASE]: Pulse #{pulse_count} Completed at Ep {episode}. Starting Smooth Un-Anchor Ramp (phi={phi})"
+                )
                 print("=" * 60 + "\n")
                 intervention_active = False
                 cooldown_active = True
@@ -464,7 +606,9 @@ def run_experiment(
 
         ep_data["obs"][step] = np.array(obs)
         ep_data["states"][step] = np.array(state)
-        ep_data["avail_actions"][step] = np.array([env.get_avail_agent_actions(i) for i in range(env_info["n_agents"])])
+        ep_data["avail_actions"][step] = np.array(
+            [env.get_avail_agent_actions(i) for i in range(env_info["n_agents"])]
+        )
 
         buffer.insert(ep_data)
         episode_rewards.append(total_reward)
@@ -500,6 +644,10 @@ def run_experiment(
         )
         if use_elite and can_collect_elite and won and (total_reward >= reward_threshold):
             elite_buffer.insert(ep_data)
+            final_alive = sum(
+                1 for i in range(env_info["n_agents"]) if ep_data["avail_actions"][step][i][0] == 0
+            )
+            elite_meta.append((status, float(total_reward), int(final_alive)))
 
         if buffer.size >= batch_size:
             for _ in range(train_steps_per_episode):
@@ -513,37 +661,130 @@ def run_experiment(
                     batch = {}
                     for k in nom_batch.keys():
                         batch[k] = torch.cat([nom_batch[k], elite_batch[k]], dim=0)
-                    learner.train_step(batch)
+                    loss_out = learner.train_step(batch)
                 else:
-                    learner.train_step(buffer.sample(batch_size))
+                    loss_out = learner.train_step(buffer.sample(batch_size))
 
-        # 5. Checkpoint evaluation
-        if (episode + 1) % 25 == 0:
-            eval_score, win_rate = evaluate_greedy(env, learner, env_info, num_episodes=20)
-            avg_train_25 = float(np.mean(episode_rewards[-25:]))
-            is_pulse_active = bool(status == "PULSE")
+                if isinstance(loss_out, (int, float, np.floating)):
+                    recent_losses.append(float(loss_out))
+                elif torch.is_tensor(loss_out):
+                    recent_losses.append(float(loss_out.detach().item()))
 
-            # Extract L_i data for the JSON
-            current_max_L = float(np.max(probe.latest_L)) if probe else 0.0
-            current_lazy_agent = int(np.argmax(probe.latest_L)) if probe else -1
-
-            collector.collect(
-                episode=episode,
-                total_episodes=total_episodes,
-                status=status,
-                avg_train=avg_train_25,
-                eval_score=eval_score,
-                win_rate=win_rate,
-                epsilon=float(np.max(eps_vec)),
-                is_pulse=is_pulse_active,
-                max_L=current_max_L,  # Logs to JSON
-                lazy_agent=current_lazy_agent  # Logs to JSON
-            )
-
-        # 6. Console progress stream (MUST BE UNINDENTED TO RUN EVERY EPISODE)
+        # Refresh L_i before checkpointing & console display
         if probe is not None:
             probe.compute_L()
 
+        if intervention_active:
+            status_tag = f"PULSE(A{target_agent})"
+        elif cooldown_active:
+            status_tag = "COOLDOWN"
+        elif is_in_refractory:
+            status_tag = "REFRACT"
+        elif is_auto and probe is not None and np.max(probe.latest_L) > auto_threshold:
+            status_tag = "L_i ALERT"
+        else:
+            status_tag = status
+
+        # 5. Checkpoint evaluation & extended telemetry
+        ckpt_diag_line = None
+        if (episode + 1) % 25 == 0:
+            eval_stats = evaluate_greedy(
+                env,
+                learner,
+                env_info,
+                num_episodes=20,
+                anchor_rnn=anchor_rnn,
+                anchor_target=anchor_target,
+            )
+            eval_score = eval_stats["eval_score"]
+            win_rate = eval_stats["win_rate"]
+            avg_train_25 = float(np.mean(episode_rewards[-25:]))
+            is_pulse_active = bool(status == "PULSE")
+
+            # Weight update velocity over last 25 episodes
+            curr_params = torch.cat([p.detach().flatten().cpu() for p in learner.eval_rnn.parameters()])
+            param_delta = float(torch.norm(curr_params - prev_params).item())
+            prev_params = curr_params
+            avg_loss = float(np.mean(recent_losses)) if recent_losses else -1.0
+            recent_losses.clear()
+
+            # L_i decomposition for top agent
+            if probe is not None:
+                top_a = int(np.argmax(probe.latest_L))
+                current_max_L = float(probe.latest_L[top_a])
+                sorted_L = np.sort(probe.latest_L)
+                l_margin = float(sorted_L[-1] - sorted_L[-2]) if len(sorted_L) > 1 else current_max_L
+                top_alive = float(probe.last_alive_rate[top_a])
+                top_spread = float(probe.last_mean_spread[top_a])
+                top_h = float(probe.last_h[top_a])
+                top_L_cond = float(probe.last_L_cond[top_a])
+                alert_streak = int(probe.alert_streak)
+                ceiling_blocks = int(probe.ceiling_block_count)
+            else:
+                top_a = -1
+                current_max_L = 0.0
+                l_margin = 0.0
+                top_alive = 0.0
+                top_spread = 0.0
+                top_h = 0.0
+                top_L_cond = 0.0
+                alert_streak = 0
+                ceiling_blocks = 0
+
+            # Elite reservoir provenance [NOMINAL, PULSE, COOLDOWN]
+            el_nom = sum(1 for s, _, _ in elite_meta if s == "NOMINAL")
+            el_pul = sum(1 for s, _, _ in elite_meta if s == "PULSE")
+            el_cld = sum(1 for s, _, _ in elite_meta if s == "COOLDOWN")
+            el_avg_r = float(np.mean([r for _, r, _ in elite_meta])) if elite_meta else 0.0
+            el_avg_alive = float(np.mean([a for _, _, a in elite_meta])) if elite_meta else 0.0
+
+            payload = {
+                "episode": episode,
+                "total_episodes": total_episodes,
+                "status": status,
+                "status_tag": status_tag,
+                "avg_train": avg_train_25,
+                "eval_score": eval_score,
+                "win_rate": win_rate,
+                "epsilon": float(np.max(eps_vec)),
+                "is_pulse": is_pulse_active,
+                "max_L": current_max_L,
+                "lazy_agent": top_a,
+                "L_cond": top_L_cond,
+                "L_margin": l_margin,
+                "top_alive_rate": top_alive,
+                "top_mean_spread": top_spread,
+                "top_entropy": top_h,
+                "alert_streak": alert_streak,
+                "ceiling_blocks": ceiling_blocks,
+                "eval_ep_len": eval_stats["ep_len"],
+                "eval_allies_alive": eval_stats["allies_alive"],
+                "eval_q_mean": eval_stats["q_mean"],
+                "eval_q_spread": eval_stats["q_spread"],
+                "flip_anc": eval_stats["flip_anc"],
+                "flip_pert": eval_stats["flip_pert"],
+                "elite_nom": el_nom,
+                "elite_pul": el_pul,
+                "elite_cld": el_cld,
+                "elite_avg_r": el_avg_r,
+                "elite_avg_alive": el_avg_alive,
+                "param_delta": param_delta,
+                "train_loss": avg_loss,
+            }
+            _collect_safe(collector, collect_accepts_kwargs, collect_allowed_params, payload)
+
+            loss_str = f" loss:{avg_loss:.4f}" if avg_loss >= 0.0 else ""
+            ckpt_diag_line = (
+                f"    -> A{top_a}[alive:{top_alive:.2f} spr:{top_spread:.2f} H:{top_h:.2f} "
+                f"Lc:{top_L_cond:.3f} dL:{l_margin:.3f} strk:{alert_streak} blk:{ceiling_blocks}] | "
+                f"Eval[alive:{eval_stats['allies_alive']:.2f} len:{eval_stats['ep_len']:.1f} "
+                f"Q:{eval_stats['q_mean']:.2f} Qspr:{eval_stats['q_spread']:.2f}] | "
+                f"Flip[anc:{eval_stats['flip_anc'] * 100:4.1f}% pert:{eval_stats['flip_pert'] * 100:4.1f}%] | "
+                f"El[N:{el_nom} P:{el_pul} C:{el_cld} r:{el_avg_r:.1f} alv:{el_avg_alive:.2f}] | "
+                f"dW:{param_delta:.3f}{loss_str}"
+            )
+
+        # 6. Console progress stream (runs every episode)
         avg_train = float(np.mean(episode_rewards[-25:])) if len(episode_rewards) > 0 else 0.0
         disp_eps = float(np.max(eps_vec))
         elite_disp = f"{elite_buffer.size:03d}/500" if use_elite else "OFF"
@@ -555,13 +796,6 @@ def run_experiment(
         else:
             l_max_disp = "OFF"
 
-        if intervention_active:
-            status_tag = f"PULSE(A{target_agent})"
-        elif is_auto and probe is not None and np.max(probe.latest_L) > auto_threshold:
-            status_tag = "L_i ALERT"
-        else:
-            status_tag = status
-
         print(
             f"\rEp {episode + 1:04d}/{total_episodes} [{status_tag:9s}] | "
             f"L_i: {l_max_disp:>9s} | "
@@ -571,9 +805,11 @@ def run_experiment(
             flush=True,
         )
 
-        # Checkpoint newline only
+        # Checkpoint newline + diagnostic telemetry line
         if (episode + 1) % 25 == 0:
             print()
+            if ckpt_diag_line is not None:
+                print(ckpt_diag_line)
 
     env.close()
     print(f"\nFinished run for mode: {mode.upper()}\n")
@@ -581,7 +817,7 @@ def run_experiment(
 
 
 if __name__ == "__main__":
-    mode = ("anp_auto_r")
+    mode = "anp_auto_r"
     map_name = "2s3z"
     seed = 11
     total_episodes = 4500
@@ -610,5 +846,5 @@ if __name__ == "__main__":
         auto_pulse_duration=auto_pulse_duration,
         pulse_max_count=pulse_max_count,
         phi=phi,
-        min_pulse_gap=min_pulse_gap
+        min_pulse_gap=min_pulse_gap,
     )

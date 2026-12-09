@@ -581,20 +581,20 @@ def run_experiment(
 
 
 if __name__ == "__main__":
-    mode = ("anp_auto")
-    map_name = "MMM"
-    seed = 42
+    mode = ("anp_auto_r")
+    map_name = "2s3z"
+    seed = 11
     total_episodes = 4500
     explore_stop = 1360
 
     pulse_start_pct = 0.500
     pulse_duration_pct = 0.010
 
-    auto_threshold = 0.09
-    auto_borderline = 1500
+    auto_threshold = 0.10
+    auto_borderline = 1400
     auto_pulse_duration = 200
     pulse_max_count = 1
-    min_pulse_gap = 500
+    min_pulse_gap = 1000
     phi = 1.8  # >1.0 front-loads perturbation decay & delays anchor release shock
 
     run_experiment(

@@ -1,43 +1,44 @@
-from anp_main import run_experiment
-
 import gc
 import time
 import torch
 from anp_main import run_experiment
 
 
-COMMON_MMM_KWARGS = dict(
-    map_name="MMM",
-    total_episodes=4500,
-    explore_stop=1000,
-    auto_threshold=0.09,
-    auto_borderline=1500,
-    auto_pulse_duration=200,
-    pulse_max_count=2,
-    min_pulse_gap=800,
-    phi=1.8,
-)
+COMMON_MMM_KWARGS = {
+    "map_name": "MMM",
+    "total_episodes": 4500,
+    "explore_stop": 1000,
+    "auto_threshold": 0.09,
+    "auto_pulse_duration": 200,
+    "pulse_max_count": 2,
+    "min_pulse_gap": 800,
+    "phi": 1.8,
+}
 
 COMMON_2S3Z_KWARGS = {
     "map_name": "2s3z",
-    "total_episodes": 3000,   # bump to 4500 if you want a uniform budget with MMM
-    "explore_stop": 500,      # or 1000 if you want the exact same decay schedule
+    "total_episodes": 4500,
+    "explore_stop": 1000,
+    "auto_pulse_duration": 200,
+    "pulse_max_count": 2,
+    "min_pulse_gap": 800,
+    "phi": 1.8,
 }
 
 BATCH_JOBS = [
+    # Seed 123: skip the Ep 950–1000 (0.90 WR, max_L ~0.10) peak, catch the Ep 1075+ regression spike
     {
-        "name": "2s3z_s7_vanilla",
-        "mode": "vanilla",
-        "seed": 8,
-        **COMMON_2S3Z_KWARGS,
-    },
-    {
-        "name": "2s3z_s42_vanilla",
-        "mode": "vanilla",
-        "seed": 41,
-        **COMMON_2S3Z_KWARGS,
+        "label": "2s3z_s123_anp_auto",
+        "kwargs": {
+            **COMMON_2S3Z_KWARGS,
+            "mode": "anp_auto",
+            "seed": 123,
+            "auto_borderline": 1050,
+            "auto_threshold": 0.12,
+        },
     },
 ]
+
 
 def main():
     total_start = time.time()

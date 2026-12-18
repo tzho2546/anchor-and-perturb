@@ -28,13 +28,13 @@ COMMON_2S3Z_KWARGS = {
 BATCH_JOBS = [
     # Seed 123: skip the Ep 950–1000 (0.90 WR, max_L ~0.10) peak, catch the Ep 1075+ regression spike
     {
-        "label": "2s3z_s123_anp_auto",
+        "label": "2s3z_s73_vanilla",
         "kwargs": {
             **COMMON_2S3Z_KWARGS,
             "mode": "anp_auto",
-            "seed": 123,
-            "auto_borderline": 1050,
+            "seed": 53,
             "auto_threshold": 0.12,
+            "auto_borderline": 1050,
         },
     },
 ]

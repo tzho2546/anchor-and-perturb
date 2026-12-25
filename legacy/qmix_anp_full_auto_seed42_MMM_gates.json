@@ -1,0 +1,40 @@
+[
+  {
+    "episode": 1542,
+    "decision": "TRIGGER",
+    "reason": "FIRST_SPIKE_CRASH",
+    "flagged_agent": 8,
+    "avg_L": 0.09009610116481781,
+    "instant_L": 0.09379620850086212,
+    "avg_window": 20,
+    "L_cond": 0.05439499393105507,
+    "alive_rate": 0.2759999930858612,
+    "mean_spread": 0.1487225741147995,
+    "entropy": 2.217132329940796,
+    "alert_streak": 1,
+    "recent_win_rate": 0.3,
+    "curr_smoothed_wr": 0.21666666666666665,
+    "best_smoothed_wr": 0.3,
+    "delta_win_rate": 0.06666666666666665,
+    "delta_eval_score": 0.3785080883107561
+  },
+  {
+    "episode": 3159,
+    "decision": "TRIGGER",
+    "reason": "LAZINESS_SPIKE",
+    "flagged_agent": 1,
+    "avg_L": 0.09102742373943329,
+    "instant_L": 0.09611880779266357,
+    "avg_window": 20,
+    "L_cond": 0.06364550441503525,
+    "alive_rate": 0.6119999885559082,
+    "mean_spread": 0.20354723930358887,
+    "entropy": 1.8933463096618652,
+    "alert_streak": 1,
+    "recent_win_rate": 0.25,
+    "curr_smoothed_wr": 0.2833333333333334,
+    "best_smoothed_wr": 0.3666666666666667,
+    "delta_win_rate": 0.11666666666666672,
+    "delta_eval_score": 0.607690950841544
+  }
+]

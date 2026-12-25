@@ -1,0 +1,21 @@
+[
+  {
+    "episode": 1500,
+    "decision": "TRIGGER",
+    "reason": "FIRST_SPIKE_CRASH",
+    "flagged_agent": 7,
+    "avg_L": 0.09477637708187103,
+    "instant_L": 0.0971042662858963,
+    "avg_window": 20,
+    "L_cond": 0.06777876615524292,
+    "alive_rate": 0.3009999990463257,
+    "mean_spread": 0.19065974652767181,
+    "entropy": 2.192420482635498,
+    "alert_streak": 1,
+    "recent_win_rate": 0.25,
+    "curr_smoothed_wr": 0.25,
+    "best_smoothed_wr": 0.3333333333333333,
+    "delta_win_rate": 0.016666666666666635,
+    "delta_eval_score": 0.24145507812499645
+  }
+]
